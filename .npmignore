@@ -1,0 +1,13 @@
+src/
+tests/
+examples/
+test-server/
+*.ts
+tsconfig.json
+vitest.config.*
+.eslintrc*
+.gitignore
+.git/
+tsc-errors.txt
+*.log
+node_modules/

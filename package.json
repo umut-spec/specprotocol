@@ -1,0 +1,51 @@
+{
+  "name": "specprotocol",
+  "version": "1.4.4",
+  "description": "A Minecraft bot framework built from scratch in TypeScript — Mineflayer alternative with full protocol support for Java Edition 1.21.4",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc --noEmit",
+    "prepublishOnly": "npm run build",
+    "example:basic": "npx tsx examples/basic-bot.ts",
+    "example:guard": "npx tsx examples/guard-bot.ts"
+  },
+  "keywords": [
+    "minecraft",
+    "bot",
+    "mineflayer",
+    "typescript",
+    "protocol",
+    "minecraft-bot",
+    "java-edition",
+    "game-bot",
+    "automation"
+  ],
+  "author": "",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": ""
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.3.3",
+    "eslint": "^10.0.2",
+    "tsx": "^4.7.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.18"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ]
+}
