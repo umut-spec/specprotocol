@@ -8,8 +8,6 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "vitest run",
-    "test:watch": "vitest",
     "lint": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "example:basic": "npx tsx examples/basic-bot.ts",
@@ -39,8 +37,7 @@
     "@types/node": "^25.3.3",
     "eslint": "^10.0.2",
     "tsx": "^4.7.0",
-    "typescript": "^5.9.3",
-    "vitest": "^4.0.18"
+    "typescript": "^5.9.3"
   },
   "files": [
     "dist/",

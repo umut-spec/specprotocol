@@ -6,3 +6,5 @@ dist/
 *.swp
 coverage/
 tsc-errors.txt
+tests/
+test-server/
