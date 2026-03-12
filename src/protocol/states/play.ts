@@ -7,6 +7,7 @@
  */
 
 import { BufferReader, BufferWriter } from '../types.js';
+import { PROTOCOL_VERSION } from './handshake.js';
 
 // ─── Play Serverbound Packet IDs (Client → Server) ─────
 
@@ -99,8 +100,21 @@ export function buildKeepAlivePacket(keepAliveId: bigint): Buffer {
 /**
  * Chat Message (unsigned).
  */
-export function buildChatMessagePacket(message: string): Buffer {
+export function buildChatMessagePacket(
+    message: string,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
+
+    if (protocolVersion <= 758) {
+        writer.writeString(message);
+        return writer.toBuffer();
+    }
+
+    if (protocolVersion === 760) {
+        throw new Error('Chat message format for protocol 760 is not supported yet');
+    }
+
     writer.writeString(message);
     writer.writeLong(BigInt(Date.now()));  // Timestamp
     writer.writeLong(0n);                  // Salt
@@ -126,13 +140,18 @@ export function buildSetPlayerPositionPacket(
     x: number,
     y: number,
     z: number,
-    onGround: boolean
+    onGround: boolean,
+    protocolVersion: number = PROTOCOL_VERSION
 ): Buffer {
     const writer = new BufferWriter();
     writer.writeDouble(x);
     writer.writeDouble(y);
     writer.writeDouble(z);
-    writer.writeBool(onGround);
+    if (protocolVersion >= 769) {
+        writer.writeUByte(onGround ? 0x01 : 0x00); // MovementFlags
+    } else {
+        writer.writeBool(onGround);
+    }
     return writer.toBuffer();
 }
 
@@ -145,7 +164,8 @@ export function buildSetPlayerPositionAndRotationPacket(
     z: number,
     yaw: number,
     pitch: number,
-    onGround: boolean
+    onGround: boolean,
+    protocolVersion: number = PROTOCOL_VERSION
 ): Buffer {
     const writer = new BufferWriter();
     writer.writeDouble(x);
@@ -153,7 +173,11 @@ export function buildSetPlayerPositionAndRotationPacket(
     writer.writeDouble(z);
     writer.writeFloat(yaw);
     writer.writeFloat(pitch);
-    writer.writeBool(onGround);
+    if (protocolVersion >= 769) {
+        writer.writeUByte(onGround ? 0x01 : 0x00); // MovementFlags
+    } else {
+        writer.writeBool(onGround);
+    }
     return writer.toBuffer();
 }
 
@@ -176,7 +200,8 @@ export function buildPlayerActionPacket(
     y: number,
     z: number,
     face: number,
-    sequence: number
+    sequence: number,
+    protocolVersion: number = PROTOCOL_VERSION
 ): Buffer {
     const writer = new BufferWriter();
     writer.writeVarInt(status);
@@ -184,14 +209,23 @@ export function buildPlayerActionPacket(
     const position = encodePosition(x, y, z);
     writer.writeLong(position);
     writer.writeByte(face);
-    writer.writeVarInt(sequence);
+    if (protocolVersion >= 759) {
+        writer.writeVarInt(sequence);
+    }
     return writer.toBuffer();
 }
 
 /**
  * Swing Arm.
  */
-export function buildSwingArmPacket(hand: number = 0): Buffer {
+export function buildSwingArmPacket(
+    hand: number = 0,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
+    if (protocolVersion < 107) {
+        return Buffer.alloc(0); // 1.8.x has empty arm animation payload
+    }
+
     const writer = new BufferWriter();
     writer.writeVarInt(hand); // 0 = main hand, 1 = off hand
     return writer.toBuffer();
@@ -262,18 +296,138 @@ export interface LoginPlayPacket {
     seaLevel: number;
 }
 
-export function parseLoginPlay(data: Buffer): LoginPlayPacket {
+export function parseLoginPlay(
+    data: Buffer,
+    protocolVersion: number = PROTOCOL_VERSION
+): LoginPlayPacket {
     const reader = new BufferReader(data);
 
     const entityId = reader.readInt();
-    const isHardcore = reader.readBool();
+    const defaults: Omit<LoginPlayPacket, 'entityId'> = {
+        isHardcore: false,
+        dimensionCount: 0,
+        dimensionNames: [],
+        maxPlayers: 0,
+        viewDistance: 10,
+        simulationDistance: 10,
+        reducedDebugInfo: false,
+        enableRespawnScreen: true,
+        doLimitedCrafting: false,
+        dimensionType: 0,
+        dimensionName: 'minecraft:overworld',
+        hashedSeed: 0n,
+        gameMode: 0,
+        previousGameMode: -1,
+        isDebug: false,
+        isFlat: false,
+        portalCooldown: 0,
+        seaLevel: 63,
+    };
 
+    const legacyDimensionName = (dimension: number): string => {
+        switch (dimension) {
+            case -1: return 'minecraft:the_nether';
+            case 1: return 'minecraft:the_end';
+            default: return 'minecraft:overworld';
+        }
+    };
+
+    // 1.8-1.12.2 legacy format.
+    if (protocolVersion <= 340) {
+        const gameMode = reader.readUByte();
+        const dimension = protocolVersion <= 47 ? reader.readByte() : reader.readInt();
+        return {
+            entityId,
+            ...defaults,
+            gameMode,
+            dimensionName: legacyDimensionName(dimension),
+        };
+    }
+
+    // 1.13-1.15 (best-effort: entity + game mode).
+    if (protocolVersion < 754) {
+        const gameMode = reader.readUByte();
+        return {
+            entityId,
+            ...defaults,
+            gameMode,
+        };
+    }
+
+    // 1.16-1.20.1: entityId, isHardcore, gameMode, previousGameMode, then complex payload.
+    if (protocolVersion < 764) {
+        const isHardcore = reader.readBool();
+        const gameMode = reader.readUByte();
+        const previousGameMode = reader.readByte();
+        return {
+            entityId,
+            ...defaults,
+            isHardcore,
+            gameMode,
+            previousGameMode,
+        };
+    }
+
+    // 1.20.2-1.20.4: fully parseable without NBT.
+    if (protocolVersion < 766) {
+        const isHardcore = reader.readBool();
+        const dimensionCount = reader.readVarInt();
+        const dimensionNames: string[] = [];
+        for (let i = 0; i < dimensionCount; i++) {
+            dimensionNames.push(reader.readString());
+        }
+
+        const maxPlayers = reader.readVarInt();
+        const viewDistance = reader.readVarInt();
+        const simulationDistance = reader.readVarInt();
+        const reducedDebugInfo = reader.readBool();
+        const enableRespawnScreen = reader.readBool();
+        const doLimitedCrafting = reader.readBool();
+        reader.readString(); // worldType
+        const worldName = reader.readString();
+        const hashedSeed = reader.readLong();
+        const gameMode = reader.readUByte();
+        const previousGameMode = reader.readByte();
+        const isDebug = reader.readBool();
+        const isFlat = reader.readBool();
+
+        const hasDeathLocation = reader.readBool();
+        if (hasDeathLocation) {
+            reader.readString();
+            reader.readLong();
+        }
+
+        const portalCooldown = reader.readVarInt();
+
+        return {
+            entityId,
+            ...defaults,
+            isHardcore,
+            dimensionCount,
+            dimensionNames,
+            maxPlayers,
+            viewDistance,
+            simulationDistance,
+            reducedDebugInfo,
+            enableRespawnScreen,
+            doLimitedCrafting,
+            dimensionName: worldName,
+            hashedSeed,
+            gameMode,
+            previousGameMode,
+            isDebug,
+            isFlat,
+            portalCooldown,
+        };
+    }
+
+    // 1.20.5-1.21.x SpawnInfo is complex; parse what is stable.
+    const isHardcore = reader.readBool();
     const dimensionCount = reader.readVarInt();
     const dimensionNames: string[] = [];
     for (let i = 0; i < dimensionCount; i++) {
         dimensionNames.push(reader.readString());
     }
-
     const maxPlayers = reader.readVarInt();
     const viewDistance = reader.readVarInt();
     const simulationDistance = reader.readVarInt();
@@ -281,30 +435,19 @@ export function parseLoginPlay(data: Buffer): LoginPlayPacket {
     const enableRespawnScreen = reader.readBool();
     const doLimitedCrafting = reader.readBool();
 
-    const dimensionType = reader.readVarInt();
-    const dimensionName = reader.readString();
-    const hashedSeed = reader.readLong();
-    const gameMode = reader.readUByte();
-    const previousGameMode = reader.readByte();
-    const isDebug = reader.readBool();
-    const isFlat = reader.readBool();
-
-    // Death location (optional)
-    const hasDeathLocation = reader.readBool();
-    if (hasDeathLocation) {
-        reader.readString(); // death dimension name
-        reader.readLong();   // death location (position)
-    }
-
-    const portalCooldown = reader.readVarInt();
-    const seaLevel = reader.readVarInt();
-
     return {
-        entityId, isHardcore, dimensionCount, dimensionNames,
-        maxPlayers, viewDistance, simulationDistance, reducedDebugInfo,
-        enableRespawnScreen, doLimitedCrafting, dimensionType,
-        dimensionName, hashedSeed, gameMode, previousGameMode,
-        isDebug, isFlat, portalCooldown, seaLevel,
+        entityId,
+        ...defaults,
+        isHardcore,
+        dimensionCount,
+        dimensionNames,
+        maxPlayers,
+        viewDistance,
+        simulationDistance,
+        reducedDebugInfo,
+        enableRespawnScreen,
+        doLimitedCrafting,
+        dimensionName: dimensionNames[0] ?? defaults.dimensionName,
     };
 }
 
@@ -321,20 +464,46 @@ export interface PlayerPositionPacket {
     flags: number;
 }
 
-export function parsePlayerPosition(data: Buffer): PlayerPositionPacket {
+export function parsePlayerPosition(
+    data: Buffer,
+    protocolVersion: number = PROTOCOL_VERSION
+): PlayerPositionPacket {
     const reader = new BufferReader(data);
-    const teleportId = reader.readVarInt();
+
+    if (protocolVersion >= 769) {
+        const teleportId = reader.readVarInt();
+        const x = reader.readDouble();
+        const y = reader.readDouble();
+        const z = reader.readDouble();
+        const velocityX = reader.readDouble();
+        const velocityY = reader.readDouble();
+        const velocityZ = reader.readDouble();
+        const yaw = reader.readFloat();
+        const pitch = reader.readFloat();
+        const flags = reader.readUByte();
+        return { teleportId, x, y, z, velocityX, velocityY, velocityZ, yaw, pitch, flags };
+    }
+
     const x = reader.readDouble();
     const y = reader.readDouble();
     const z = reader.readDouble();
-    const velocityX = reader.readDouble();
-    const velocityY = reader.readDouble();
-    const velocityZ = reader.readDouble();
     const yaw = reader.readFloat();
     const pitch = reader.readFloat();
-    const flags = reader.readInt();
+    const flags = reader.readByte() & 0xFF;
+    const teleportId = reader.remaining > 0 ? reader.readVarInt() : -1;
 
-    return { teleportId, x, y, z, velocityX, velocityY, velocityZ, yaw, pitch, flags };
+    return {
+        teleportId,
+        x,
+        y,
+        z,
+        velocityX: 0,
+        velocityY: 0,
+        velocityZ: 0,
+        yaw,
+        pitch,
+        flags,
+    };
 }
 
 export interface SystemChatPacket {
@@ -512,10 +681,28 @@ export function buildPlayerCommandPacket(
 /**
  * Chat Command — sends a / command (1.19+, different from chat message).
  */
-export function buildChatCommandPacket(command: string): Buffer {
+export function buildChatCommandPacket(
+    command: string,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
-    writer.writeString(command);
-    return writer.toBuffer();
+
+    if (protocolVersion >= 766) {
+        writer.writeString(command);
+        return writer.toBuffer();
+    }
+
+    if (protocolVersion >= 761) {
+        writer.writeString(command);
+        writer.writeLong(BigInt(Date.now())); // timestamp
+        writer.writeLong(0n);                 // salt
+        writer.writeVarInt(0);                // argument signatures count
+        writer.writeVarInt(0);                // message count
+        writer.writeBytes(Buffer.alloc(3));   // acknowledged bitset
+        return writer.toBuffer();
+    }
+
+    throw new Error(`Command packet format is unsupported for protocol ${protocolVersion}`);
 }
 
 /**
@@ -542,8 +729,13 @@ export function buildUseItemOnPacket(
     cursorX: number, cursorY: number, cursorZ: number,
     insideBlock: boolean,
     worldBorderHit: boolean,
-    sequence: number
+    sequence: number,
+    protocolVersion: number = PROTOCOL_VERSION
 ): Buffer {
+    if (protocolVersion < 759) {
+        throw new Error(`Use-item-on packet format is unsupported for protocol ${protocolVersion}`);
+    }
+
     const writer = new BufferWriter();
     writer.writeVarInt(hand); // 0 = main, 1 = off
     writer.writeLong(encodePosition(x, y, z));
@@ -552,7 +744,9 @@ export function buildUseItemOnPacket(
     writer.writeFloat(cursorY);
     writer.writeFloat(cursorZ);
     writer.writeBool(insideBlock);
-    writer.writeBool(worldBorderHit);
+    if (protocolVersion >= 769) {
+        writer.writeBool(worldBorderHit);
+    }
     writer.writeVarInt(sequence);
     return writer.toBuffer();
 }
@@ -560,13 +754,35 @@ export function buildUseItemOnPacket(
 /**
  * Use Item — use the item in hand (eat, throw, shoot bow, etc.).
  */
-export function buildUseItemPacket(hand: number, sequence: number, yaw: number = 0, pitch: number = 0): Buffer {
+export function buildUseItemPacket(
+    hand: number,
+    sequence: number,
+    yaw: number = 0,
+    pitch: number = 0,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
-    writer.writeVarInt(hand);
-    writer.writeVarInt(sequence);
-    writer.writeFloat(yaw);
-    writer.writeFloat(pitch);
-    return writer.toBuffer();
+
+    if (protocolVersion >= 769) {
+        writer.writeVarInt(hand);
+        writer.writeVarInt(sequence);
+        writer.writeFloat(yaw);
+        writer.writeFloat(pitch);
+        return writer.toBuffer();
+    }
+
+    if (protocolVersion >= 759) {
+        writer.writeVarInt(hand);
+        writer.writeVarInt(sequence);
+        return writer.toBuffer();
+    }
+
+    if (protocolVersion >= 107) {
+        writer.writeVarInt(hand);
+        return writer.toBuffer();
+    }
+
+    throw new Error(`Use-item packet format is unsupported for protocol ${protocolVersion}`);
 }
 
 /**
@@ -583,7 +799,8 @@ export function buildInteractEntityPacket(
     type: InteractEntityType,
     sneaking: boolean,
     targetX?: number, targetY?: number, targetZ?: number,
-    hand?: number
+    hand?: number,
+    protocolVersion: number = PROTOCOL_VERSION
 ): Buffer {
     const writer = new BufferWriter();
     writer.writeVarInt(entityId);
@@ -596,16 +813,25 @@ export function buildInteractEntityPacket(
     } else if (type === InteractEntityType.INTERACT) {
         writer.writeVarInt(hand ?? 0);
     }
-    writer.writeBool(sneaking);
+    if (protocolVersion >= 754) {
+        writer.writeBool(sneaking);
+    }
     return writer.toBuffer();
 }
 
 /**
  * Player Abilities (Serverbound) — toggle flying.
  */
-export function buildPlayerAbilitiesServerboundPacket(flying: boolean): Buffer {
+export function buildPlayerAbilitiesServerboundPacket(
+    flying: boolean,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
     writer.writeByte(flying ? 0x02 : 0x00); // 0x02 = flying flag
+    if (protocolVersion < 754) {
+        writer.writeFloat(0.05); // flying speed
+        writer.writeFloat(0.10); // walking speed
+    }
     return writer.toBuffer();
 }
 
@@ -696,20 +922,36 @@ export function buildResourcePackResponsePacket(uuid: string, status: ResourcePa
 /**
  * Set Player Rotation only.
  */
-export function buildSetPlayerRotationPacket(yaw: number, pitch: number, onGround: boolean): Buffer {
+export function buildSetPlayerRotationPacket(
+    yaw: number,
+    pitch: number,
+    onGround: boolean,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
     writer.writeFloat(yaw);
     writer.writeFloat(pitch);
-    writer.writeBool(onGround);
+    if (protocolVersion >= 769) {
+        writer.writeUByte(onGround ? 0x01 : 0x00); // MovementFlags
+    } else {
+        writer.writeBool(onGround);
+    }
     return writer.toBuffer();
 }
 
 /**
  * Set Player On Ground only.
  */
-export function buildSetPlayerOnGroundPacket(onGround: boolean): Buffer {
+export function buildSetPlayerOnGroundPacket(
+    onGround: boolean,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
-    writer.writeBool(onGround);
+    if (protocolVersion >= 769) {
+        writer.writeUByte(onGround ? 0x01 : 0x00); // MovementFlags
+    } else {
+        writer.writeBool(onGround);
+    }
     return writer.toBuffer();
 }
 

@@ -101,7 +101,7 @@ src/
 │   └── states/
 │       ├── handshake.ts  # Handshake paketi
 │       ├── login.ts      # Login state paketleri
-│       └── play.ts       # Play state paketleri (1.21.4 packet ID'leri)
+│       └── play.ts       # Play state paketleri (version-adaptive packet ID'leri)
 │
 ├── auth/
 │   ├── offline.ts        # Offline UUID generation (MD5-based v3)

@@ -7,9 +7,10 @@
  */
 
 import { BufferWriter } from '../types.js';
+import { DEFAULT_PROTOCOL_VERSION } from '../version.js';
 
-/** Minecraft protocol version for 1.21.4 */
-export const PROTOCOL_VERSION = 769;
+/** Default Minecraft protocol version resolved from minecraft-data */
+export const PROTOCOL_VERSION = DEFAULT_PROTOCOL_VERSION;
 
 /** Next state values */
 export enum NextState {

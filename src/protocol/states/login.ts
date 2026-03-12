@@ -11,6 +11,7 @@
  */
 
 import { BufferReader, BufferWriter } from '../types.js';
+import { PROTOCOL_VERSION } from './handshake.js';
 
 // ─── Packet IDs ─────────────────────────────────────────
 
@@ -37,10 +38,22 @@ export enum LoginClientboundPackets {
  * Build Login Start packet (0x00).
  * Sent by client to begin the login process.
  */
-export function buildLoginStartPacket(username: string, playerUUID: string): Buffer {
+export function buildLoginStartPacket(
+    username: string,
+    playerUUID: string,
+    protocolVersion: number = PROTOCOL_VERSION
+): Buffer {
     const writer = new BufferWriter();
     writer.writeString(username);     // Player Name
-    writer.writeUUID(playerUUID);     // Player UUID
+
+    // 1.20.2+ requires UUID, 1.19-1.20.1 uses optional UUID, older has username only.
+    if (protocolVersion >= 764) {
+        writer.writeUUID(playerUUID);
+    } else if (protocolVersion >= 760) {
+        writer.writeBool(true);
+        writer.writeUUID(playerUUID);
+    }
+
     return writer.toBuffer();
 }
 
@@ -84,12 +97,18 @@ export interface EncryptionRequestPacket {
     shouldAuthenticate: boolean;
 }
 
-export function parseEncryptionRequestPacket(data: Buffer): EncryptionRequestPacket {
+export function parseEncryptionRequestPacket(
+    data: Buffer,
+    protocolVersion: number = PROTOCOL_VERSION
+): EncryptionRequestPacket {
     const reader = new BufferReader(data);
     const serverId = reader.readString();
     const publicKey = reader.readByteArray();
     const verifyToken = reader.readByteArray();
-    const shouldAuthenticate = reader.readBool();
+    const shouldAuthenticate =
+        protocolVersion >= 769 && reader.remaining > 0
+            ? reader.readBool()
+            : true;
     return { serverId, publicKey, verifyToken, shouldAuthenticate };
 }
 
@@ -103,20 +122,32 @@ export interface LoginSuccessPacket {
     }>;
 }
 
-export function parseLoginSuccessPacket(data: Buffer): LoginSuccessPacket {
+export function parseLoginSuccessPacket(
+    data: Buffer,
+    protocolVersion: number = PROTOCOL_VERSION
+): LoginSuccessPacket {
     const reader = new BufferReader(data);
-    const uuid = reader.readUUID();
+    const uuid = protocolVersion >= 735
+        ? reader.readUUID()
+        : reader.readString();
     const username = reader.readString();
 
     // Properties array
-    const numProperties = reader.readVarInt();
     const properties: LoginSuccessPacket['properties'] = [];
+    if (reader.remaining <= 0) {
+        return { uuid, username, properties };
+    }
+
+    const numProperties = reader.readVarInt();
 
     for (let i = 0; i < numProperties; i++) {
         const name = reader.readString();
         const value = reader.readString();
-        const isSigned = reader.readBool();
-        const signature = isSigned ? reader.readString() : undefined;
+        let signature: string | undefined;
+        if (reader.remaining > 0) {
+            const isSigned = reader.readBool();
+            signature = isSigned ? reader.readString() : undefined;
+        }
         properties.push({ name, value, signature });
     }
 

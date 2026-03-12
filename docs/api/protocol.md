@@ -95,7 +95,7 @@ import {
 } from 'specprotocol';
 ```
 
-### Play (1.21.4)
+### Play (version-adaptive)
 
 **Serverbound (Client → Server):**
 

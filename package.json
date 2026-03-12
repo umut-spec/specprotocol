@@ -1,7 +1,7 @@
 {
   "name": "specprotocol",
-  "version": "1.4.4",
-  "description": "A Minecraft bot framework built from scratch in TypeScript — Mineflayer alternative with full protocol support for Java Edition 1.21.4",
+  "version": "1.4.5",
+  "description": "A Minecraft bot framework built from scratch in TypeScript with dynamic packet mapping for Java Edition 1.8-1.21.x",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "commonjs",
@@ -44,5 +44,8 @@
     "docs/",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "dependencies": {
+    "minecraft-data": "^3.105.0"
+  }
 }

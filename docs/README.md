@@ -1,6 +1,6 @@
 # 📚 SpecProtocol Dokümantasyonu
 
-SpecProtocol, Minecraft Java Edition 1.21.4 için sıfırdan yazılmış bir bot framework'üdür.
+SpecProtocol, Minecraft Java Edition 1.8-1.21.x aralığı için sıfırdan yazılmış bir bot framework'üdür.
 
 ## İçindekiler
 

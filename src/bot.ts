@@ -26,8 +26,6 @@ import { generateSharedSecret, encryptRSA, computeServerHash } from './protocol/
 // Protocol states
 import { buildHandshakePacket, PROTOCOL_VERSION, NextState } from './protocol/states/handshake.js';
 import {
-    LoginServerboundPackets,
-    LoginClientboundPackets,
     buildLoginStartPacket,
     buildEncryptionResponsePacket,
     buildLoginAcknowledgedPacket,
@@ -39,19 +37,16 @@ import {
     parseLoginPluginRequestPacket,
 } from './protocol/states/login.js';
 import {
-    PlayServerboundPackets,
-    PlayClientboundPackets,
-    buildKeepAlivePacket,
     buildConfirmTeleportationPacket,
     buildSetPlayerPositionPacket,
     buildSetPlayerPositionAndRotationPacket,
     buildSetPlayerRotationPacket,
     buildSetPlayerOnGroundPacket,
-    buildClientInformationPacket,
     buildPlayerActionPacket,
     buildSetHeldItemPacket,
     buildPlayerCommandPacket,
     buildClientStatusPacket,
+    buildChatMessagePacket,
     buildChatCommandPacket,
     buildUseItemOnPacket,
     buildUseItemPacket,
@@ -66,7 +61,6 @@ import {
     ClientStatusAction,
     InteractEntityType,
     GameEventType,
-    parseKeepAlive,
     parseLoginPlay,
     parsePlayerPosition,
     parseSystemChat,
@@ -91,6 +85,12 @@ import {
     parseAcknowledgeBlockChange,
     encodePosition,
 } from './protocol/states/play.js';
+import {
+    resolvePacketId,
+    resolveProtocolInfo,
+    type ProtocolVersionInput,
+    type ResolvedProtocolInfo,
+} from './protocol/version.js';
 
 // World & Entity
 import { World } from './world/world.js';
@@ -173,6 +173,101 @@ export interface BotEvents {
     'end': () => void;
 }
 
+const MISSING_PACKET_ID = -1;
+
+interface LoginClientPacketIds {
+    disconnect: number;
+    encryptionBegin: number;
+    success: number;
+    compress: number;
+    loginPluginRequest: number;
+}
+
+interface LoginServerPacketIds {
+    loginStart: number;
+    encryptionBegin: number;
+    loginPluginResponse: number;
+    loginAcknowledged: number;
+}
+
+interface ConfigurationClientPacketIds {
+    disconnect: number;
+    finishConfiguration: number;
+    keepAlive: number;
+    ping: number;
+    customPayload: number;
+    registryData: number;
+    featureFlags: number;
+    tags: number;
+    selectKnownPacks: number;
+    cookieRequest: number;
+    addResourcePack: number;
+    serverLinks: number;
+}
+
+interface ConfigurationServerPacketIds {
+    finishConfiguration: number;
+    keepAlive: number;
+    pong: number;
+    selectKnownPacks: number;
+}
+
+interface PlayClientPacketIds {
+    keepAlive: number;
+    chunkBatchFinished: number;
+    login: number;
+    position: number;
+    updateHealth: number;
+    blockChange: number;
+    bossBar: number;
+    spawnEntity: number;
+    entityDestroy: number;
+    relEntityMove: number;
+    entityMoveLook: number;
+    entityVelocity: number;
+    entityHeadRotation: number;
+    gameStateChange: number;
+    respawn: number;
+    experience: number;
+    updateTime: number;
+    spawnPosition: number;
+    openWindow: number;
+    windowItems: number;
+    setSlot: number;
+    closeWindow: number;
+    ping: number;
+    acknowledgePlayerDigging: number;
+    disconnect: number;
+    abilities: number;
+    systemChat: number;
+    profilelessChat: number;
+    legacyChat: number;
+}
+
+interface PlayServerPacketIds {
+    keepAlive: number;
+    chunkBatchReceived: number;
+    teleportConfirm: number;
+    position: number;
+    positionLook: number;
+    look: number;
+    flying: number;
+    chat: number;
+    chatMessage: number;
+    chatCommand: number;
+    useEntity: number;
+    armAnimation: number;
+    entityAction: number;
+    blockDig: number;
+    blockPlace: number;
+    useItem: number;
+    heldItemSlot: number;
+    abilities: number;
+    clientCommand: number;
+    closeWindow: number;
+    pong: number;
+}
+
 // ─── Bot Options ────────────────────────────────────────
 
 export interface BotOptions {
@@ -182,7 +277,7 @@ export interface BotOptions {
     /** 'offline' for cracked servers, 'microsoft' for online mode */
     auth?: 'offline' | 'microsoft';
     /** Protocol version (default: latest supported) */
-    version?: number;
+    version?: ProtocolVersionInput;
     /** View distance to request */
     viewDistance?: number;
     /** Log level */
@@ -240,7 +335,19 @@ export class Bot extends TypedEventEmitter<BotEvents> {
     public readonly weather: Weather;
 
     // Config
-    private readonly options: Required<Pick<BotOptions, 'host' | 'port' | 'version' | 'viewDistance'>>;
+    private readonly options: {
+        host: string;
+        port: number;
+        version: number;
+        viewDistance: number;
+    };
+    private readonly protocolInfo: ResolvedProtocolInfo;
+    private readonly loginClientIds: LoginClientPacketIds;
+    private readonly loginServerIds: LoginServerPacketIds;
+    private readonly configurationClientIds: ConfigurationClientPacketIds;
+    private readonly configurationServerIds: ConfigurationServerPacketIds;
+    private readonly playClientIds: PlayClientPacketIds;
+    private readonly playServerIds: PlayServerPacketIds;
 
     // Packet handlers for play state
     private packetHandlers = new Map<number, Array<(data: Buffer) => void>>();
@@ -258,10 +365,12 @@ export class Bot extends TypedEventEmitter<BotEvents> {
     constructor(options: BotOptions) {
         super();
 
+        this.protocolInfo = resolveProtocolInfo(options.version ?? PROTOCOL_VERSION);
+
         this.options = {
             host: options.host,
             port: options.port ?? 25565,
-            version: options.version ?? PROTOCOL_VERSION,
+            version: this.protocolInfo.protocolVersion,
             viewDistance: options.viewDistance ?? 10,
         };
 
@@ -269,6 +378,110 @@ export class Bot extends TypedEventEmitter<BotEvents> {
         this._username = options.username;
 
         this.logger = new Logger('Bot', options.logLevel ?? LogLevel.INFO);
+        this.logger.info(
+            `Using protocol ${this.protocolInfo.protocolVersion} (${this.protocolInfo.minecraftVersion})`
+        );
+
+        const missing = MISSING_PACKET_ID;
+        const loginToClient = this.protocolInfo.packetMappings.login.toClient;
+        const loginToServer = this.protocolInfo.packetMappings.login.toServer;
+        const configToClient = this.protocolInfo.packetMappings.configuration?.toClient ?? {};
+        const configToServer = this.protocolInfo.packetMappings.configuration?.toServer ?? {};
+        const playToClient = this.protocolInfo.packetMappings.play.toClient;
+        const playToServer = this.protocolInfo.packetMappings.play.toServer;
+
+        this.loginClientIds = {
+            disconnect: resolvePacketId(loginToClient, ['disconnect']) ?? missing,
+            encryptionBegin: resolvePacketId(loginToClient, ['encryption_begin']) ?? missing,
+            success: resolvePacketId(loginToClient, ['success']) ?? missing,
+            compress: resolvePacketId(loginToClient, ['compress']) ?? missing,
+            loginPluginRequest: resolvePacketId(loginToClient, ['login_plugin_request']) ?? missing,
+        };
+
+        this.loginServerIds = {
+            loginStart: resolvePacketId(loginToServer, ['login_start']) ?? missing,
+            encryptionBegin: resolvePacketId(loginToServer, ['encryption_begin']) ?? missing,
+            loginPluginResponse: resolvePacketId(loginToServer, ['login_plugin_response']) ?? missing,
+            loginAcknowledged: resolvePacketId(loginToServer, ['login_acknowledged']) ?? missing,
+        };
+
+        this.configurationClientIds = {
+            disconnect: resolvePacketId(configToClient, ['disconnect']) ?? missing,
+            finishConfiguration: resolvePacketId(configToClient, ['finish_configuration']) ?? missing,
+            keepAlive: resolvePacketId(configToClient, ['keep_alive']) ?? missing,
+            ping: resolvePacketId(configToClient, ['ping']) ?? missing,
+            customPayload: resolvePacketId(configToClient, ['custom_payload']) ?? missing,
+            registryData: resolvePacketId(configToClient, ['registry_data']) ?? missing,
+            featureFlags: resolvePacketId(configToClient, ['feature_flags']) ?? missing,
+            tags: resolvePacketId(configToClient, ['tags']) ?? missing,
+            selectKnownPacks: resolvePacketId(configToClient, ['select_known_packs']) ?? missing,
+            cookieRequest: resolvePacketId(configToClient, ['cookie_request']) ?? missing,
+            addResourcePack: resolvePacketId(configToClient, ['add_resource_pack', 'resource_pack_send']) ?? missing,
+            serverLinks: resolvePacketId(configToClient, ['server_links']) ?? missing,
+        };
+
+        this.configurationServerIds = {
+            finishConfiguration: resolvePacketId(configToServer, ['finish_configuration']) ?? missing,
+            keepAlive: resolvePacketId(configToServer, ['keep_alive']) ?? missing,
+            pong: resolvePacketId(configToServer, ['pong']) ?? missing,
+            selectKnownPacks: resolvePacketId(configToServer, ['select_known_packs']) ?? missing,
+        };
+
+        this.playClientIds = {
+            keepAlive: resolvePacketId(playToClient, ['keep_alive']) ?? missing,
+            chunkBatchFinished: resolvePacketId(playToClient, ['chunk_batch_finished']) ?? missing,
+            login: resolvePacketId(playToClient, ['login']) ?? missing,
+            position: resolvePacketId(playToClient, ['position']) ?? missing,
+            updateHealth: resolvePacketId(playToClient, ['update_health']) ?? missing,
+            blockChange: resolvePacketId(playToClient, ['block_change']) ?? missing,
+            bossBar: resolvePacketId(playToClient, ['boss_bar']) ?? missing,
+            spawnEntity: resolvePacketId(playToClient, ['spawn_entity']) ?? missing,
+            entityDestroy: resolvePacketId(playToClient, ['entity_destroy']) ?? missing,
+            relEntityMove: resolvePacketId(playToClient, ['rel_entity_move']) ?? missing,
+            entityMoveLook: resolvePacketId(playToClient, ['entity_move_look']) ?? missing,
+            entityVelocity: resolvePacketId(playToClient, ['entity_velocity']) ?? missing,
+            entityHeadRotation: resolvePacketId(playToClient, ['entity_head_rotation']) ?? missing,
+            gameStateChange: resolvePacketId(playToClient, ['game_state_change']) ?? missing,
+            respawn: resolvePacketId(playToClient, ['respawn']) ?? missing,
+            experience: resolvePacketId(playToClient, ['experience']) ?? missing,
+            updateTime: resolvePacketId(playToClient, ['update_time']) ?? missing,
+            spawnPosition: resolvePacketId(playToClient, ['spawn_position']) ?? missing,
+            openWindow: resolvePacketId(playToClient, ['open_window']) ?? missing,
+            windowItems: resolvePacketId(playToClient, ['window_items']) ?? missing,
+            setSlot: resolvePacketId(playToClient, ['set_slot']) ?? missing,
+            closeWindow: resolvePacketId(playToClient, ['close_window']) ?? missing,
+            ping: resolvePacketId(playToClient, ['ping']) ?? missing,
+            acknowledgePlayerDigging: resolvePacketId(playToClient, ['acknowledge_player_digging']) ?? missing,
+            disconnect: resolvePacketId(playToClient, ['kick_disconnect']) ?? missing,
+            abilities: resolvePacketId(playToClient, ['abilities']) ?? missing,
+            systemChat: resolvePacketId(playToClient, ['system_chat']) ?? missing,
+            profilelessChat: resolvePacketId(playToClient, ['profileless_chat']) ?? missing,
+            legacyChat: resolvePacketId(playToClient, ['chat']) ?? missing,
+        };
+
+        this.playServerIds = {
+            keepAlive: resolvePacketId(playToServer, ['keep_alive']) ?? missing,
+            chunkBatchReceived: resolvePacketId(playToServer, ['chunk_batch_received']) ?? missing,
+            teleportConfirm: resolvePacketId(playToServer, ['teleport_confirm']) ?? missing,
+            position: resolvePacketId(playToServer, ['position']) ?? missing,
+            positionLook: resolvePacketId(playToServer, ['position_look']) ?? missing,
+            look: resolvePacketId(playToServer, ['look']) ?? missing,
+            flying: resolvePacketId(playToServer, ['flying']) ?? missing,
+            chat: resolvePacketId(playToServer, ['chat']) ?? missing,
+            chatMessage: resolvePacketId(playToServer, ['chat_message']) ?? missing,
+            chatCommand: resolvePacketId(playToServer, ['chat_command']) ?? missing,
+            useEntity: resolvePacketId(playToServer, ['use_entity']) ?? missing,
+            armAnimation: resolvePacketId(playToServer, ['arm_animation']) ?? missing,
+            entityAction: resolvePacketId(playToServer, ['entity_action']) ?? missing,
+            blockDig: resolvePacketId(playToServer, ['block_dig']) ?? missing,
+            blockPlace: resolvePacketId(playToServer, ['block_place']) ?? missing,
+            useItem: resolvePacketId(playToServer, ['use_item']) ?? missing,
+            heldItemSlot: resolvePacketId(playToServer, ['held_item_slot']) ?? missing,
+            abilities: resolvePacketId(playToServer, ['abilities']) ?? missing,
+            clientCommand: resolvePacketId(playToServer, ['client_command']) ?? missing,
+            closeWindow: resolvePacketId(playToServer, ['close_window']) ?? missing,
+            pong: resolvePacketId(playToServer, ['pong']) ?? missing,
+        };
 
         // Initialize subsystems
         this.world = new World();
@@ -324,6 +537,25 @@ export class Bot extends TypedEventEmitter<BotEvents> {
     get isAlive(): boolean { return this._isAlive; }
     get position(): Vec3 { return this.entity.position; }
 
+    private requirePacketId(packetId: number, packetName: string): number {
+        if (packetId === MISSING_PACKET_ID) {
+            throw new Error(
+                `Packet '${packetName}' is unavailable for protocol ${this.options.version} (${this.protocolInfo.minecraftVersion})`
+            );
+        }
+        return packetId;
+    }
+
+    private sendPlayPacket(packetId: number, data: Buffer, packetName: string): void {
+        this.connection.sendPacket(this.requirePacketId(packetId, packetName), data);
+    }
+
+    private emitChatFromComponent(rawContent: string, isOverlay: boolean): void {
+        const message = ChatMessage.parse(rawContent);
+        this.emit('chatMessage', message, isOverlay);
+        this.emit('chat', message.toString(), isOverlay);
+    }
+
     // ─── Connect & Login ────────────────────────────────
 
     /**
@@ -377,8 +609,8 @@ export class Bot extends TypedEventEmitter<BotEvents> {
         // Step 3: Send Login Start
         this.logger.info(`Logging in as ${this._username} (${uuid})...`);
         this.connection.sendPacket(
-            LoginServerboundPackets.LOGIN_START,
-            buildLoginStartPacket(this._username, uuid)
+            this.requirePacketId(this.loginServerIds.loginStart, 'login_start'),
+            buildLoginStartPacket(this._username, uuid, this.options.version)
         );
 
         // Step 4: Handle login response packets
@@ -428,68 +660,77 @@ export class Bot extends TypedEventEmitter<BotEvents> {
 
     private async handleLoginPacket(packet: RawPacket, onComplete: () => void): Promise<void> {
         switch (packet.id) {
-            case LoginClientboundPackets.ENCRYPTION_REQUEST: {
+            case this.loginClientIds.encryptionBegin: {
                 await this.handleEncryptionRequest(packet.data);
                 break;
             }
 
-            case LoginClientboundPackets.SET_COMPRESSION: {
+            case this.loginClientIds.compress: {
                 const { threshold } = parseSetCompressionPacket(packet.data);
                 this.connection.enableCompression(threshold);
                 this.logger.info(`Compression enabled (threshold: ${threshold})`);
                 break;
             }
 
-            case LoginClientboundPackets.LOGIN_SUCCESS: {
-                const success = parseLoginSuccessPacket(packet.data);
+            case this.loginClientIds.success: {
+                const success = parseLoginSuccessPacket(packet.data, this.options.version);
                 this._username = success.username;
                 this._uuid = success.uuid;
                 this.logger.info(`Login successful! ${success.username} (${success.uuid})`);
 
                 // Send Login Acknowledged
-                this.connection.sendPacket(
-                    LoginServerboundPackets.LOGIN_ACKNOWLEDGED,
-                    buildLoginAcknowledgedPacket()
-                );
+                if (this.loginServerIds.loginAcknowledged !== MISSING_PACKET_ID) {
+                    this.connection.sendPacket(
+                        this.loginServerIds.loginAcknowledged,
+                        buildLoginAcknowledgedPacket()
+                    );
+                }
 
                 // Remove login handler FIRST, then enter Configuration state
                 onComplete();
 
                 // Enter Configuration state — handle config packets before Play
-                this.handleConfigurationState().then(() => {
+                if (this.protocolInfo.supportsConfigurationState) {
+                    this.handleConfigurationState().then(() => {
+                        this.setupPlayStateHandlers();
+                        this.emit('login');
+                    }).catch((err: unknown) => {
+                        this.logger.error('Configuration state failed:', err);
+                        const error = err instanceof Error ? err : new Error(String(err));
+                        this.emit('error', error);
+                        this.disconnect();
+                    });
+                } else {
                     this.setupPlayStateHandlers();
                     this.emit('login');
-                }).catch((err: unknown) => {
-                    this.logger.error('Configuration state failed:', err);
-                    const error = err instanceof Error ? err : new Error(String(err));
-                    this.emit('error', error);
-                    this.disconnect();
-                });
+                }
                 break;
             }
 
-            case LoginClientboundPackets.DISCONNECT: {
+            case this.loginClientIds.disconnect: {
                 const { reason } = parseDisconnectPacket(packet.data);
                 this.logger.error(`Disconnected during login: ${reason}`);
                 this.emit('kicked', reason);
                 throw new Error(`Disconnected during login: ${reason}`);
             }
 
-            case LoginClientboundPackets.LOGIN_PLUGIN_REQUEST: {
+            case this.loginClientIds.loginPluginRequest: {
                 const pluginReq = parseLoginPluginRequestPacket(packet.data);
                 this.logger.debug(`Login plugin request: ${pluginReq.channel}`);
                 // Respond with "not understood"
-                this.connection.sendPacket(
-                    LoginServerboundPackets.LOGIN_PLUGIN_RESPONSE,
-                    buildLoginPluginResponsePacket(pluginReq.messageId)
-                );
+                if (this.loginServerIds.loginPluginResponse !== MISSING_PACKET_ID) {
+                    this.connection.sendPacket(
+                        this.loginServerIds.loginPluginResponse,
+                        buildLoginPluginResponsePacket(pluginReq.messageId)
+                    );
+                }
                 break;
             }
         }
     }
 
     private async handleEncryptionRequest(data: Buffer): Promise<void> {
-        const request = parseEncryptionRequestPacket(data);
+        const request = parseEncryptionRequestPacket(data, this.options.version);
         this.logger.info('Handling encryption...');
 
         // Generate shared secret
@@ -509,7 +750,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
         }
 
         this.connection.sendPacket(
-            LoginServerboundPackets.ENCRYPTION_RESPONSE,
+            this.requirePacketId(this.loginServerIds.encryptionBegin, 'encryption_begin'),
             buildEncryptionResponsePacket(encryptedSecret, encryptedToken)
         );
         this.connection.enableEncryption(sharedSecret);
@@ -522,7 +763,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * In 1.20.2+, the server sends registry data, feature flags, etc. before Play.
      * When the server sends Finish Configuration (0x03), we transition to Play.
      *
-     * 1.21.4 Configuration Clientbound Packet IDs:
+     * Example configuration clientbound packet IDs (latest protocol):
      *   0x00 = Cookie Request
      *   0x01 = Plugin Message
      *   0x02 = Disconnect
@@ -564,89 +805,95 @@ export class Bot extends TypedEventEmitter<BotEvents> {
 
             const configHandler = (packet: RawPacket) => {
                 switch (packet.id) {
-                    case 0x03: {
+                    case this.configurationClientIds.finishConfiguration: {
                         // Finish Configuration (clientbound)
                         this.logger.info('Configuration complete, entering Play state...');
 
-                        // Send Acknowledge Finish Configuration (serverbound 0x03)
-                        this.connection.sendPacket(0x03, Buffer.alloc(0));
+                        // Send Acknowledge Finish Configuration (serverbound)
+                        this.connection.sendPacket(
+                            this.requirePacketId(this.configurationServerIds.finishConfiguration, 'finish_configuration'),
+                            Buffer.alloc(0)
+                        );
 
                         finish(resolve);
                         break;
                     }
 
-                    case 0x04: {
+                    case this.configurationClientIds.keepAlive: {
                         // Keep Alive (clientbound) — must respond or get kicked
-                        const reader = new BufferReader(packet.data);
-                        const keepAliveId = reader.readLong();
-                        this.logger.debug(`Config: Keep alive (${keepAliveId})`);
-                        // Respond with same keep alive ID (serverbound 0x04)
-                        const kaWriter = new BufferWriter();
-                        kaWriter.writeLong(keepAliveId);
-                        this.connection.sendPacket(0x04, kaWriter.toBuffer());
+                        if (this.configurationServerIds.keepAlive !== MISSING_PACKET_ID) {
+                            this.connection.sendPacket(this.configurationServerIds.keepAlive, packet.data);
+                        }
                         break;
                     }
 
-                    case 0x01: {
+                    case this.configurationClientIds.customPayload: {
                         // Plugin Message (clientbound) — ignore
                         this.logger.debug('Config: Plugin message received');
                         break;
                     }
 
-                    case 0x07: {
+                    case this.configurationClientIds.registryData: {
                         // Registry Data — ignore (we don't track registry data yet)
                         this.logger.debug('Config: Registry data received');
                         break;
                     }
 
-                    case 0x0C: {
+                    case this.configurationClientIds.featureFlags: {
                         // Feature Flags — ignore
                         this.logger.debug('Config: Feature flags received');
                         break;
                     }
 
-                    case 0x0D: {
+                    case this.configurationClientIds.tags: {
                         // Update Tags — ignore
                         this.logger.debug('Config: Tags update received');
                         break;
                     }
 
-                    case 0x0E: {
+                    case this.configurationClientIds.selectKnownPacks: {
                         // Known Packs (clientbound) — respond with empty known packs
                         this.logger.debug('Config: Known packs request');
                         // Send Known Packs response (serverbound 0x07) — empty
                         const knownPacksWriter = new BufferWriter();
                         knownPacksWriter.writeVarInt(0); // 0 known packs
-                        this.connection.sendPacket(0x07, knownPacksWriter.toBuffer());
+                        if (this.configurationServerIds.selectKnownPacks !== MISSING_PACKET_ID) {
+                            this.connection.sendPacket(
+                                this.configurationServerIds.selectKnownPacks,
+                                knownPacksWriter.toBuffer()
+                            );
+                        }
                         break;
                     }
 
-                    case 0x05: {
+                    case this.configurationClientIds.ping: {
                         // Ping — respond with pong
                         this.logger.debug('Config: Ping received');
-                        this.connection.sendPacket(0x02, packet.data); // Pong (serverbound 0x02)
+                        if (this.configurationServerIds.pong !== MISSING_PACKET_ID) {
+                            this.connection.sendPacket(this.configurationServerIds.pong, packet.data);
+                        }
                         break;
                     }
 
-                    case 0x00: {
+                    case this.configurationClientIds.cookieRequest: {
                         // Cookie Request — ignore
                         this.logger.debug('Config: Cookie request');
                         break;
                     }
 
-                    case 0x09: {
+                    case this.configurationClientIds.addResourcePack: {
                         // Add Resource Pack — respond with accepted (status 3 = accepted)
                         this.logger.debug('Config: Resource pack request');
                         break;
                     }
 
-                    case 0x10: {
+                    case this.configurationClientIds.serverLinks: {
                         // Server Links — ignore
                         this.logger.debug('Config: Server links received');
                         break;
                     }
 
-                    case 0x02: {
+                    case this.configurationClientIds.disconnect: {
                         // Disconnect
                         const reader = new BufferReader(packet.data);
                         const reason = reader.readString();
@@ -695,29 +942,30 @@ export class Bot extends TypedEventEmitter<BotEvents> {
 
     private handlePlayPacket(packet: RawPacket): void {
         switch (packet.id) {
-            case PlayClientboundPackets.KEEP_ALIVE: {
-                const { keepAliveId } = parseKeepAlive(packet.data);
-                this.connection.sendPacket(
-                    PlayServerboundPackets.KEEP_ALIVE,
-                    buildKeepAlivePacket(keepAliveId)
-                );
+            case this.playClientIds.keepAlive: {
+                if (this.playServerIds.keepAlive !== MISSING_PACKET_ID) {
+                    // Keep alive payload type changes by protocol; echo raw payload safely.
+                    this.connection.sendPacket(this.playServerIds.keepAlive, packet.data);
+                }
                 break;
             }
 
-            case PlayClientboundPackets.CHUNK_BATCH_FINISHED: {
+            case this.playClientIds.chunkBatchFinished: {
                 // Must respond with chunk_batch_received or server kicks
-                const writer = new BufferWriter();
-                writer.writeFloat(20.0); // chunks per tick
-                this.connection.sendPacket(
-                    PlayServerboundPackets.CHUNK_BATCH_RECEIVED,
-                    writer.toBuffer()
-                );
+                if (this.playServerIds.chunkBatchReceived !== MISSING_PACKET_ID) {
+                    const writer = new BufferWriter();
+                    writer.writeFloat(20.0); // chunks per tick
+                    this.connection.sendPacket(
+                        this.playServerIds.chunkBatchReceived,
+                        writer.toBuffer()
+                    );
+                }
                 break;
             }
 
-            case PlayClientboundPackets.LOGIN: {
+            case this.playClientIds.login: {
                 try {
-                    const login = parseLoginPlay(packet.data);
+                    const login = parseLoginPlay(packet.data, this.options.version);
                     this._entityId = login.entityId;
                     this._gameMode = login.gameMode;
                     this.entity.id = login.entityId;
@@ -736,9 +984,9 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.PLAYER_POSITION: {
+            case this.playClientIds.position: {
                 try {
-                    const pos = parsePlayerPosition(packet.data);
+                    const pos = parsePlayerPosition(packet.data, this.options.version);
 
                     // Apply relative/absolute position based on flags
                     const flags = pos.flags;
@@ -751,10 +999,15 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                     this.entity.pitch = pos.pitch;
 
                     // Must confirm teleportation
-                    this.connection.sendPacket(
-                        PlayServerboundPackets.CONFIRM_TELEPORTATION,
-                        buildConfirmTeleportationPacket(pos.teleportId)
-                    );
+                    if (
+                        this.playServerIds.teleportConfirm !== MISSING_PACKET_ID &&
+                        pos.teleportId >= 0
+                    ) {
+                        this.connection.sendPacket(
+                            this.playServerIds.teleportConfirm,
+                            buildConfirmTeleportationPacket(pos.teleportId)
+                        );
+                    }
 
                     this.emit('position', this.entity.position);
                 } catch (err) {
@@ -763,7 +1016,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_HEALTH: {
+            case this.playClientIds.updateHealth: {
                 const { health, food, saturation } = parseSetHealth(packet.data);
                 this._health = health;
                 this._food = food;
@@ -785,7 +1038,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.BLOCK_UPDATE: {
+            case this.playClientIds.blockChange: {
                 try {
                     const update = parseBlockUpdate(packet.data);
                     this.world.setBlock(update.x, update.y, update.z, update.blockId);
@@ -796,7 +1049,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.BOSS_BAR: {
+            case this.playClientIds.bossBar: {
                 try {
                     const boss = parseBossBar(packet.data);
                     this.bossBars.handleBossBar(boss.uuid, boss.action, boss.data);
@@ -806,7 +1059,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SPAWN_ENTITY: {
+            case this.playClientIds.spawnEntity: {
                 try {
                     const spawn = parseSpawnEntity(packet.data);
                     const entity = new Entity(
@@ -825,7 +1078,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.REMOVE_ENTITIES: {
+            case this.playClientIds.entityDestroy: {
                 try {
                     const { entityIds } = parseRemoveEntities(packet.data);
                     for (const entityId of entityIds) {
@@ -838,7 +1091,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.ENTITY_POSITION: {
+            case this.playClientIds.relEntityMove: {
                 try {
                     const pos = parseEntityPosition(packet.data);
                     const entity = this.entities.get(pos.entityId);
@@ -854,7 +1107,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.ENTITY_POSITION_AND_ROTATION: {
+            case this.playClientIds.entityMoveLook: {
                 try {
                     const pos = parseEntityPositionAndRotation(packet.data);
                     const entity = this.entities.get(pos.entityId);
@@ -872,7 +1125,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_ENTITY_VELOCITY: {
+            case this.playClientIds.entityVelocity: {
                 try {
                     const vel = parseEntityVelocity(packet.data);
                     this.emit('entityVelocity', vel.entityId, new Vec3(vel.velocityX, vel.velocityY, vel.velocityZ));
@@ -880,7 +1133,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.ENTITY_HEAD_ROTATION: {
+            case this.playClientIds.entityHeadRotation: {
                 try {
                     const rot = parseEntityHeadRotation(packet.data);
                     const entity = this.entities.get(rot.entityId);
@@ -891,7 +1144,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.GAME_EVENT: {
+            case this.playClientIds.gameStateChange: {
                 try {
                     const ev = parseGameEvent(packet.data);
                     if (ev.event === GameEventType.CHANGE_GAME_MODE) {
@@ -900,20 +1153,23 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                     this.weather.handleGameEvent(ev.event, ev.value);
                     if (ev.event === GameEventType.START_WAITING_FOR_LEVEL_CHUNKS) {
                         // Send position confirmation after chunks start loading
-                        this.connection.sendPacket(
-                            PlayServerboundPackets.SET_PLAYER_POSITION_AND_ROTATION,
-                            buildSetPlayerPositionAndRotationPacket(
-                                this.entity.position.x, this.entity.position.y, this.entity.position.z,
-                                this.entity.yaw, this.entity.pitch, true
-                            )
-                        );
+                        if (this.playServerIds.positionLook !== MISSING_PACKET_ID) {
+                            this.connection.sendPacket(
+                                this.playServerIds.positionLook,
+                                buildSetPlayerPositionAndRotationPacket(
+                                    this.entity.position.x, this.entity.position.y, this.entity.position.z,
+                                    this.entity.yaw, this.entity.pitch, true,
+                                    this.options.version
+                                )
+                            );
+                        }
                     }
                     this.emit('gameEvent', ev.event, ev.value);
                 } catch (_) { /* ignore */ }
                 break;
             }
 
-            case PlayClientboundPackets.RESPAWN: {
+            case this.playClientIds.respawn: {
                 try {
                     const resp = parseRespawn(packet.data);
                     this._gameMode = resp.gameMode;
@@ -927,7 +1183,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_EXPERIENCE: {
+            case this.playClientIds.experience: {
                 try {
                     const exp = parseSetExperience(packet.data);
                     this._experience = exp.totalExperience;
@@ -937,7 +1193,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.UPDATE_TIME: {
+            case this.playClientIds.updateTime: {
                 try {
                     const time = parseUpdateTime(packet.data);
                     this._worldAge = time.worldAge;
@@ -947,7 +1203,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_DEFAULT_SPAWN_POSITION: {
+            case this.playClientIds.spawnPosition: {
                 try {
                     const sp = parseSetDefaultSpawnPosition(packet.data);
                     this._spawnPosition = new Vec3(sp.x, sp.y, sp.z);
@@ -956,7 +1212,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.OPEN_SCREEN: {
+            case this.playClientIds.openWindow: {
                 try {
                     const open = parseOpenScreen(packet.data);
                     this.inventory.openWindow(open.windowId, 0);
@@ -966,7 +1222,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_CONTAINER_CONTENT: {
+            case this.playClientIds.windowItems: {
                 try {
                     const reader = new BufferReader(packet.data);
                     const windowId = reader.readUByte();
@@ -981,7 +1237,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SET_CONTAINER_SLOT: {
+            case this.playClientIds.setSlot: {
                 try {
                     const slot = parseSetContainerSlot(packet.data);
                     const item = Inventory.parseItem(new BufferReader(slot.slotData));
@@ -993,31 +1249,33 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.CONTAINER_CLOSE: {
+            case this.playClientIds.closeWindow: {
                 this.inventory.closeWindow();
                 break;
             }
 
-            case PlayClientboundPackets.PING: {
+            case this.playClientIds.ping: {
                 try {
                     const reader = new BufferReader(packet.data);
                     const pingId = reader.readInt();
-                    this.connection.sendPacket(
-                        PlayServerboundPackets.PONG,
-                        buildPongPacket(pingId)
-                    );
+                    if (this.playServerIds.pong !== MISSING_PACKET_ID) {
+                        this.connection.sendPacket(
+                            this.playServerIds.pong,
+                            buildPongPacket(pingId)
+                        );
+                    }
                 } catch (_) { /* ignore */ }
                 break;
             }
 
-            case PlayClientboundPackets.ACKNOWLEDGE_BLOCK_CHANGE: {
+            case this.playClientIds.acknowledgePlayerDigging: {
                 try {
                     parseAcknowledgeBlockChange(packet.data);
                 } catch (_) { /* ignore */ }
                 break;
             }
 
-            case PlayClientboundPackets.DISCONNECT: {
+            case this.playClientIds.disconnect: {
                 const { reason } = parseDisconnectPlay(packet.data);
                 this.logger.warn(`Kicked: ${reason}`);
                 this.stopPhysicsTick();
@@ -1025,7 +1283,7 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.PLAYER_ABILITIES: {
+            case this.playClientIds.abilities: {
                 try {
                     const abilities = parsePlayerAbilities(packet.data);
                     this.logger.debug(`Abilities: flags=${abilities.flags} fly=${abilities.flyingSpeed} walk=${abilities.walkingSpeed}`);
@@ -1035,12 +1293,29 @@ export class Bot extends TypedEventEmitter<BotEvents> {
                 break;
             }
 
-            case PlayClientboundPackets.SYSTEM_CHAT: {
+            case this.playClientIds.systemChat: {
                 try {
                     const chat = parseSystemChat(packet.data);
-                    const message = ChatMessage.parse(chat.content);
-                    this.emit('chatMessage', message, chat.isOverlay);
-                    this.emit('chat', message.toString(), chat.isOverlay);
+                    this.emitChatFromComponent(chat.content, chat.isOverlay);
+                } catch (_) { /* ignore */ }
+                break;
+            }
+
+            case this.playClientIds.profilelessChat: {
+                try {
+                    const reader = new BufferReader(packet.data);
+                    const content = reader.readString();
+                    this.emitChatFromComponent(content, false);
+                } catch (_) { /* ignore */ }
+                break;
+            }
+
+            case this.playClientIds.legacyChat: {
+                try {
+                    const reader = new BufferReader(packet.data);
+                    const content = reader.readString();
+                    const position = reader.remaining > 0 ? reader.readByte() : 0;
+                    this.emitChatFromComponent(content, position === 2);
                 } catch (_) { /* ignore */ }
                 break;
             }
@@ -1055,12 +1330,18 @@ export class Bot extends TypedEventEmitter<BotEvents> {
             if (!this._isAlive || !this.connection.connected) return;
             // Send position to server every tick to stay "alive"
             try {
-                this.connection.sendPacket(
-                    PlayServerboundPackets.SET_PLAYER_POSITION_AND_ROTATION,
+                this.sendPlayPacket(
+                    this.playServerIds.positionLook,
                     buildSetPlayerPositionAndRotationPacket(
-                        this.entity.position.x, this.entity.position.y, this.entity.position.z,
-                        this.entity.yaw, this.entity.pitch, true
-                    )
+                        this.entity.position.x,
+                        this.entity.position.y,
+                        this.entity.position.z,
+                        this.entity.yaw,
+                        this.entity.pitch,
+                        true,
+                        this.options.version
+                    ),
+                    'position_look'
                 );
             } catch (_) {
                 this.stopPhysicsTick();
@@ -1110,43 +1391,76 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Send a chat message.
      */
     chat(message: string): void {
-        const chatPlugin = this.plugins.get<ChatPlugin>('chat');
-        if (chatPlugin) {
-            chatPlugin.chat(message);
+        if (this.playServerIds.chatMessage !== MISSING_PACKET_ID) {
+            this.sendPlayPacket(
+                this.playServerIds.chatMessage,
+                buildChatMessagePacket(message, this.options.version),
+                'chat_message'
+            );
+            return;
         }
+
+        if (this.playServerIds.chat !== MISSING_PACKET_ID) {
+            this.sendPlayPacket(
+                this.playServerIds.chat,
+                buildChatMessagePacket(message, this.options.version),
+                'chat'
+            );
+            return;
+        }
+
+        throw new Error(`Chat is not supported for protocol ${this.options.version}`);
     }
 
     /**
      * Send a / command (e.g. bot.command('gamemode creative')).
      */
     command(cmd: string): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.CHAT_COMMAND,
-            buildChatCommandPacket(cmd)
-        );
+        if (this.playServerIds.chatCommand !== MISSING_PACKET_ID) {
+            try {
+                this.sendPlayPacket(
+                    this.playServerIds.chatCommand,
+                    buildChatCommandPacket(cmd, this.options.version),
+                    'chat_command'
+                );
+                return;
+            } catch (_) {
+                // Fallback to plain chat command below.
+            }
+        }
+
+        this.chat(`/${cmd}`);
     }
 
     /**
      * Attack an entity.
      */
     attack(entity: Entity): void {
-        const combatPlugin = this.plugins.get<CombatPlugin>('combat');
-        if (combatPlugin) {
-            combatPlugin.attack(entity);
-        }
+        this.attackEntity(entity.id);
     }
 
     /**
      * Attack entity by ID (raw packet).
      */
     attackEntity(entityId: number): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.INTERACT,
-            buildInteractEntityPacket(entityId, InteractEntityType.ATTACK, this._isSneaking)
+        this.sendPlayPacket(
+            this.playServerIds.useEntity,
+            buildInteractEntityPacket(
+                entityId,
+                InteractEntityType.ATTACK,
+                this._isSneaking,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                this.options.version
+            ),
+            'use_entity'
         );
-        this.connection.sendPacket(
-            PlayServerboundPackets.SWING_ARM,
-            buildSwingArmPacket(0)
+        this.sendPlayPacket(
+            this.playServerIds.armAnimation,
+            buildSwingArmPacket(0, this.options.version),
+            'arm_animation'
         );
     }
 
@@ -1154,9 +1468,19 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Right-click / use an entity (villager trade, mount, etc.).
      */
     useEntity(entityId: number, hand: number = 0): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.INTERACT,
-            buildInteractEntityPacket(entityId, InteractEntityType.INTERACT, this._isSneaking, undefined, undefined, undefined, hand)
+        this.sendPlayPacket(
+            this.playServerIds.useEntity,
+            buildInteractEntityPacket(
+                entityId,
+                InteractEntityType.INTERACT,
+                this._isSneaking,
+                undefined,
+                undefined,
+                undefined,
+                hand,
+                this.options.version
+            ),
+            'use_entity'
         );
     }
 
@@ -1166,9 +1490,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
     setPosition(x: number, y: number, z: number, onGround: boolean = true): void {
         this.entity.position = new Vec3(x, y, z);
         this.entity.onGround = onGround;
-        this.connection.sendPacket(
-            PlayServerboundPackets.SET_PLAYER_POSITION,
-            buildSetPlayerPositionPacket(x, y, z, onGround)
+        this.sendPlayPacket(
+            this.playServerIds.position,
+            buildSetPlayerPositionPacket(x, y, z, onGround, this.options.version),
+            'position'
         );
     }
 
@@ -1184,9 +1509,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
         this.entity.yaw = yaw;
         this.entity.pitch = pitch;
         this.entity.onGround = onGround;
-        this.connection.sendPacket(
-            PlayServerboundPackets.SET_PLAYER_POSITION_AND_ROTATION,
-            buildSetPlayerPositionAndRotationPacket(x, y, z, yaw, pitch, onGround)
+        this.sendPlayPacket(
+            this.playServerIds.positionLook,
+            buildSetPlayerPositionAndRotationPacket(x, y, z, yaw, pitch, onGround, this.options.version),
+            'position_look'
         );
     }
 
@@ -1202,16 +1528,18 @@ export class Bot extends TypedEventEmitter<BotEvents> {
         this.entity.yaw = yaw;
         this.entity.pitch = pitch;
 
-        this.connection.sendPacket(
-            PlayServerboundPackets.SET_PLAYER_POSITION_AND_ROTATION,
+        this.sendPlayPacket(
+            this.playServerIds.positionLook,
             buildSetPlayerPositionAndRotationPacket(
                 this.entity.position.x,
                 this.entity.position.y,
                 this.entity.position.z,
                 yaw,
                 pitch,
-                this.entity.onGround
-            )
+                this.entity.onGround,
+                this.options.version
+            ),
+            'position_look'
         );
     }
 
@@ -1220,12 +1548,13 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     sprint(enabled: boolean): void {
         this._isSprinting = enabled;
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_COMMAND,
+        this.sendPlayPacket(
+            this.playServerIds.entityAction,
             buildPlayerCommandPacket(
                 this._entityId,
                 enabled ? PlayerCommandAction.START_SPRINTING : PlayerCommandAction.STOP_SPRINTING
-            )
+            ),
+            'entity_action'
         );
     }
 
@@ -1234,12 +1563,13 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     sneak(enabled: boolean): void {
         this._isSneaking = enabled;
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_COMMAND,
+        this.sendPlayPacket(
+            this.playServerIds.entityAction,
             buildPlayerCommandPacket(
                 this._entityId,
                 enabled ? PlayerCommandAction.START_SNEAKING : PlayerCommandAction.STOP_SNEAKING
-            )
+            ),
+            'entity_action'
         );
     }
 
@@ -1249,23 +1579,42 @@ export class Bot extends TypedEventEmitter<BotEvents> {
     dig(x: number, y: number, z: number, face: number = 1): void {
         this._actionSequence++;
         // Start digging
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_ACTION,
-            buildPlayerActionPacket(PlayerActionStatus.STARTED_DIGGING, x, y, z, face, this._actionSequence)
+        this.sendPlayPacket(
+            this.playServerIds.blockDig,
+            buildPlayerActionPacket(
+                PlayerActionStatus.STARTED_DIGGING,
+                x,
+                y,
+                z,
+                face,
+                this._actionSequence,
+                this.options.version
+            ),
+            'block_dig'
         );
 
         // Swing arm animation
-        this.connection.sendPacket(
-            PlayServerboundPackets.SWING_ARM,
-            buildSwingArmPacket(0)
+        this.sendPlayPacket(
+            this.playServerIds.armAnimation,
+            buildSwingArmPacket(0, this.options.version),
+            'arm_animation'
         );
 
         // For creative mode, finish immediately
         if (this._gameMode === 1) {
             this._actionSequence++;
-            this.connection.sendPacket(
-                PlayServerboundPackets.PLAYER_ACTION,
-                buildPlayerActionPacket(PlayerActionStatus.FINISHED_DIGGING, x, y, z, face, this._actionSequence)
+            this.sendPlayPacket(
+                this.playServerIds.blockDig,
+                buildPlayerActionPacket(
+                    PlayerActionStatus.FINISHED_DIGGING,
+                    x,
+                    y,
+                    z,
+                    face,
+                    this._actionSequence,
+                    this.options.version
+                ),
+                'block_dig'
             );
         }
     }
@@ -1275,13 +1624,28 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     placeBlock(x: number, y: number, z: number, face: number = 1, hand: number = 0): void {
         this._actionSequence++;
-        this.connection.sendPacket(
-            PlayServerboundPackets.USE_ITEM_ON,
-            buildUseItemOnPacket(hand, x, y, z, face, 0.5, 0.5, 0.5, false, false, this._actionSequence)
+        this.sendPlayPacket(
+            this.playServerIds.blockPlace,
+            buildUseItemOnPacket(
+                hand,
+                x,
+                y,
+                z,
+                face,
+                0.5,
+                0.5,
+                0.5,
+                false,
+                false,
+                this._actionSequence,
+                this.options.version
+            ),
+            'block_place'
         );
-        this.connection.sendPacket(
-            PlayServerboundPackets.SWING_ARM,
-            buildSwingArmPacket(hand)
+        this.sendPlayPacket(
+            this.playServerIds.armAnimation,
+            buildSwingArmPacket(hand, this.options.version),
+            'arm_animation'
         );
     }
 
@@ -1290,9 +1654,16 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     useItem(hand: number = 0): void {
         this._actionSequence++;
-        this.connection.sendPacket(
-            PlayServerboundPackets.USE_ITEM,
-            buildUseItemPacket(hand, this._actionSequence, this.entity.yaw, this.entity.pitch)
+        this.sendPlayPacket(
+            this.playServerIds.useItem,
+            buildUseItemPacket(
+                hand,
+                this._actionSequence,
+                this.entity.yaw,
+                this.entity.pitch,
+                this.options.version
+            ),
+            'use_item'
         );
     }
 
@@ -1301,9 +1672,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     setHeldItem(slot: number): void {
         if (slot < 0 || slot > 8) throw new Error('Slot must be 0-8');
-        this.connection.sendPacket(
-            PlayServerboundPackets.SET_HELD_ITEM,
-            buildSetHeldItemPacket(slot)
+        this.sendPlayPacket(
+            this.playServerIds.heldItemSlot,
+            buildSetHeldItemPacket(slot),
+            'held_item_slot'
         );
     }
 
@@ -1311,9 +1683,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Swing arm animation.
      */
     swingArm(hand: number = 0): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.SWING_ARM,
-            buildSwingArmPacket(hand)
+        this.sendPlayPacket(
+            this.playServerIds.armAnimation,
+            buildSwingArmPacket(hand, this.options.version),
+            'arm_animation'
         );
     }
 
@@ -1322,12 +1695,18 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     dropItem(dropStack: boolean = false): void {
         this._actionSequence++;
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_ACTION,
+        this.sendPlayPacket(
+            this.playServerIds.blockDig,
             buildPlayerActionPacket(
                 dropStack ? PlayerActionStatus.DROP_ITEM_STACK : PlayerActionStatus.DROP_ITEM,
-                0, 0, 0, 0, this._actionSequence
-            )
+                0,
+                0,
+                0,
+                0,
+                this._actionSequence,
+                this.options.version
+            ),
+            'block_dig'
         );
     }
 
@@ -1336,9 +1715,18 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      */
     swapHands(): void {
         this._actionSequence++;
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_ACTION,
-            buildPlayerActionPacket(PlayerActionStatus.SWAP_ITEM_IN_HAND, 0, 0, 0, 0, this._actionSequence)
+        this.sendPlayPacket(
+            this.playServerIds.blockDig,
+            buildPlayerActionPacket(
+                PlayerActionStatus.SWAP_ITEM_IN_HAND,
+                0,
+                0,
+                0,
+                0,
+                this._actionSequence,
+                this.options.version
+            ),
+            'block_dig'
         );
     }
 
@@ -1346,9 +1734,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Toggle flying (creative/spectator mode).
      */
     fly(enabled: boolean): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.PLAYER_ABILITIES,
-            buildPlayerAbilitiesServerboundPacket(enabled)
+        this.sendPlayPacket(
+            this.playServerIds.abilities,
+            buildPlayerAbilitiesServerboundPacket(enabled, this.options.version),
+            'abilities'
         );
     }
 
@@ -1356,9 +1745,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Respawn after death.
      */
     respawn(): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.CLIENT_STATUS,
-            buildClientStatusPacket(ClientStatusAction.PERFORM_RESPAWN)
+        this.sendPlayPacket(
+            this.playServerIds.clientCommand,
+            buildClientStatusPacket(ClientStatusAction.PERFORM_RESPAWN),
+            'client_command'
         );
         this._isAlive = true;
     }
@@ -1367,9 +1757,10 @@ export class Bot extends TypedEventEmitter<BotEvents> {
      * Close the currently open container.
      */
     closeContainer(windowId: number = 0): void {
-        this.connection.sendPacket(
-            PlayServerboundPackets.CLOSE_CONTAINER,
-            buildCloseContainerPacket(windowId)
+        this.sendPlayPacket(
+            this.playServerIds.closeWindow,
+            buildCloseContainerPacket(windowId),
+            'close_window'
         );
     }
 

@@ -37,6 +37,15 @@ export {
     type PacketDefinition,
 } from './protocol/packet.js';
 export { PROTOCOL_VERSION } from './protocol/states/handshake.js';
+export {
+    resolveProtocolInfo,
+    resolvePacketId,
+    MIN_SUPPORTED_PROTOCOL_VERSION,
+    MAX_SUPPORTED_PROTOCOL_VERSION,
+    DEFAULT_PROTOCOL_VERSION,
+    type ProtocolVersionInput,
+    type ResolvedProtocolInfo,
+} from './protocol/version.js';
 
 // World
 export { World } from './world/world.js';

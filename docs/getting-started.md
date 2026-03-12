@@ -6,7 +6,7 @@
 npm install specprotocol
 ```
 
-> **Gereksinimler:** Node.js ≥ 18, Minecraft Java Edition 1.21.4 sunucusu
+> **Gereksinimler:** Node.js ≥ 18, Minecraft Java Edition 1.8-1.21.x sunucusu
 
 ## Hızlı Başlangıç
 
